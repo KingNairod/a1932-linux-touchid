@@ -9,6 +9,8 @@ This builds on the excellent [KaiT2en](https://github.com/kaiT2en/KaiT2en-Fedora
 bridge (fprintd ↔ T2 BiometricKit). It is a set of patches and configs **based on** that work.
 It is **not** KaiT2en and is not affiliated with or endorsed by that project.
 
+Reported upstream: [kaiT2en/KaiT2en-Fedora#150](https://github.com/kaiT2en/KaiT2en-Fedora/issues/150).
+
 > Tested on: MacBookAir8,2 (A1932), bridgeOS 17P2551, Linux Mint 22.3 XFCE (Ubuntu 24.04 base),
 > t2 kernel, KaiT2en `t2-touchid` 0.1.0-3, fprintd 1.94.3, libfprint 1.94.7.
 
