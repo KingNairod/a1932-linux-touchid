@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Mirror xfce4-screensaver's lock state into logind's LockedHint.
+
+xfce4-screensaver does not set LockedHint itself; the t2-touchid daemon
+(wake-on-touch) reads it to know when to watch the Touch ID sensor.
+"""
+import sys
+from gi.repository import Gio, GLib
+
+system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+last = None
+
+def set_hint(locked):
+    global last
+    if locked == last:
+        return
+    try:
+        system.call_sync("org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+                         "org.freedesktop.login1.Session", "SetLockedHint",
+                         GLib.Variant("(b)", (locked,)), None, Gio.DBusCallFlags.NONE, 2000, None)
+        last = locked
+    except GLib.Error as e:
+        print(f"lock-hint: SetLockedHint({locked}) failed: {e.message}", file=sys.stderr)
+
+def on_signal(conn, sender, path, iface, signal, params):
+    set_hint(bool(params.unpack()[0]))
+
+def initial():
+    try:
+        r = session.call_sync("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver", "org.xfce.ScreenSaver",
+                              "GetActive", None, GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 2000, None)
+        set_hint(bool(r.unpack()[0]))
+    except GLib.Error:
+        set_hint(False)
+    return False
+
+session.signal_subscribe(None, "org.xfce.ScreenSaver", "ActiveChanged", "/org/xfce/ScreenSaver",
+                         None, Gio.DBusSignalFlags.NONE, on_signal)
+GLib.timeout_add_seconds(2, initial)
+GLib.MainLoop().run()

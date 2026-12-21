@@ -1,0 +1,497 @@
+diff -ruN a/t2-services/t2-touchid/daemon/main.rs b/t2-services/t2-touchid/daemon/main.rs
+--- a/t2-services/t2-touchid/daemon/main.rs	2026-12-20 21:28:37.748852104 -0700
++++ b/t2-services/t2-touchid/daemon/main.rs	2026-12-20 21:28:37.750960544 -0700
+@@ -19,6 +19,8 @@
+ mod keyboard;
+ mod resume;
+ mod signal;
++mod wake;
++mod status;
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+@@ -82,6 +84,14 @@
+     }
+     let resumed = resume::watch();
+     let mut unreachable_since: Option<Instant> = None;
++    let wake_enabled = wake::enabled() && config.bind_user.is_some();
++    let mut waker: Option<wake::Waker> = None;
++    let mut lock_checked = Instant::now() - Duration::from_secs(10);
++    let mut locked = false;
++    let mut wake_quiet_until = Instant::now();
++    if wake_enabled {
++        log("wake-on-touch enabled");
++    }
+     log(&format!(
+         "watching {} for uid {} with flags {:#x}",
+         config.socket,
+@@ -104,10 +114,12 @@
+                 Ok(mut opened) => {
+                     log("BiometricKit session open");
+                     (user_id, identities) = find_fingers(&mut opened, user_id);
++                    report_fingers(&identities);
+                     session = Some(opened);
+                 }
+                 Err(error) => {
+                     log(&format!("cannot reach the sensor: {error:#}"));
++                    status::set("unreachable", 0, &format!("{error:#}"));
+                     // Only fall the prompt back to the password once the sensor
+                     // has stayed unreachable past the grace window; a link
+                     // returning after resume settles well within it.
+@@ -157,6 +169,28 @@
+         if !fprint::device_is_open(&config.socket) {
+             stages_set = false;
+             prompt.set(State::Idle);
++            if wake_enabled && !identities.is_empty() && Instant::now() >= wake_quiet_until {
++                if lock_checked.elapsed() >= Duration::from_secs(1) {
++                    let now_locked = wake::session_locked(config.bind_user.as_deref().unwrap());
++                    if now_locked != locked {
++                        log(if now_locked { "session locked: watching for a touch to wake" } else { "session unlocked" });
++                    }
++                    locked = now_locked;
++                    lock_checked = Instant::now();
++                }
++                if locked {
++                    match watch_for_wake(session.as_mut().unwrap(), &config, &mut waker) {
++                        Ok(true) => wake_quiet_until = Instant::now() + Duration::from_millis(1500),
++                        Ok(false) => {}
++                        Err(error) => {
++                            log(&format!("wake watch failed: {error:#}"));
++                            session = None;
++                            sleep(SETTLE);
++                        }
++                    }
++                    continue;
++                }
++            }
+             sleep(IDLE_POLL);
+             continue;
+         }
+@@ -170,6 +204,7 @@
+         // for the life of the session.
+         if identities.is_empty() {
+             (user_id, identities) = find_fingers(session.as_mut().unwrap(), user_id);
++            report_fingers(&identities);
+         }
+ 
+         // One touch is enough: the finger is already enrolled in the SEP.
+@@ -196,6 +231,18 @@
+     }
+ }
+ 
++fn report_fingers(identities: &[Identity]) {
++    if identities.is_empty() {
++        status::set(
++            "needs_macos_login",
++            0,
++            "T2 reachable but no enrolled fingers visible: log into macOS with the password, then Restart",
++        );
++    } else {
++        status::set("ok", identities.len(), "Touch ID ready");
++    }
++}
++
+ /// Read the enrolled fingers for the configured uid, or search for the uid
+ /// that has some when none was configured or the configured one has none.
+ fn find_fingers(session: &mut Session, configured: u32) -> (u32, Vec<Identity>) {
+@@ -212,7 +259,7 @@
+         let found = read(session, configured);
+         if !found.is_empty() {
+             log(&format!("macOS uid {configured} has {} enrolled finger(s)", found.len()));
+-            return (configured, found);
++            return (configured, add_extra_uids(session, configured, found));
+         }
+         log(&format!("macOS uid {configured} has no enrolled finger, looking for one that has"));
+     }
+@@ -231,6 +278,66 @@
+     (configured, Vec::new())
+ }
+ 
++/// While locked and fprintd is not asking: arm the sensor, and on a finger
++/// tap Shift so the locker shows its prompt. Returns true if it woke it.
++/// Match results are discarded here; only fprintd's own request decides.
++fn watch_for_wake(
++    session: &mut Session,
++    config: &Config,
++    waker: &mut Option<wake::Waker>,
++) -> Result<bool> {
++    if waker.is_none() {
++        *waker = Some(wake::Waker::new()?);
++    }
++    session.start_match(config.flags, proto::NO_CREDENTIAL_SET)?;
++    let deadline = Instant::now() + MATCH_WINDOW;
++    let mut woke = false;
++    while Instant::now() < deadline {
++        if fprint::device_is_open(&config.socket) {
++            break;
++        }
++        match session.next_event(EVENT_WAIT)? {
++            Some(Event::FingerDown) => {
++                log("touch while locked: waking the lock screen");
++                waker.as_ref().unwrap().tap()?;
++                woke = true;
++                break;
++            }
++            Some(Event::MatchResult { .. }) => break,
++            _ => {}
++        }
++    }
++    session.cancel()?;
++    Ok(woke)
++}
++
++/// T2_TOUCHID_SINGLE_PRINT=1: expose all SEP fingers to fprintd as ONE
++/// print (the first). fprintd builds whose device lacks identify only verify
++/// the first stored print for "any", so with several bound prints only that
++/// one finger could ever pass. The SEP still does the real matching.
++fn single_print() -> bool {
++    std::env::var("T2_TOUCHID_SINGLE_PRINT").is_ok_and(|v| v == "1")
++}
++
++/// T2_TOUCHID_EXTRA_UIDS (comma separated): further macOS uids whose enrolled
++/// fingers are accepted too, for one person with fingers under several
++/// macOS accounts. Their fingers are bound to the same Linux user.
++fn add_extra_uids(session: &mut Session, primary: u32, found: Vec<Identity>) -> Vec<Identity> {
++    let Ok(list) = std::env::var("T2_TOUCHID_EXTRA_UIDS") else {
++        return found;
++    };
++    for uid in list.split(',').filter_map(|part| part.trim().parse::<u32>().ok()) {
++        if uid == primary {
++            continue;
++        }
++        match session.add_identities(uid) {
++            Ok(added) => log(&format!("also accepting macOS uid {uid}: {added} enrolled finger(s)")),
++            Err(error) => log(&format!("could not read the identity inventory for uid {uid}: {error:#}")),
++        }
++    }
++    session.identities().to_vec()
++}
++
+ /// Bind every enrolled finger fprintd does not know yet to the configured
+ /// Linux account. The binding is only the statement that this SEP identity
+ /// belongs to that account; the finger itself still has to be presented at
+@@ -240,7 +347,8 @@
+ fn bind_missing(config: &Config, user: &str, identities: &[Identity]) -> bool {
+     let store = std::path::Path::new(fprint::STORE);
+     let mut all_bound = true;
+-    for (slot, identity) in identities.iter().enumerate() {
++    let count = if single_print() { identities.len().min(1) } else { identities.len() };
++    for (slot, identity) in identities.iter().take(count).enumerate() {
+         let id = fprint::print_id(identity);
+         if fprint::is_bound(store, &id) {
+             continue;
+@@ -317,7 +425,8 @@
+     // First of all, before anything can take time: fprintd drops a stored
+     // finger the moment it finds the device does not have it, so the bound
+     // ones have to be back in place before it looks.
+-    for identity in identities {
++    let count = if single_print() { identities.len().min(1) } else { identities.len() };
++    for identity in identities.iter().take(count) {
+         let id = fprint::print_id(identity);
+         if fprint::is_bound(std::path::Path::new(fprint::STORE), &id) {
+             fprint::send(&config.socket, &format!("INSERT {id}"))?;
+@@ -393,7 +502,8 @@
+ 
+     match outcome {
+         Some(Some(slot)) => {
+-            let id = fprint::print_id(&identities[slot]);
++            let reported = if single_print() { 0 } else { slot };
++            let id = fprint::print_id(&identities[reported]);
+             fprint::send(&config.socket, &format!("SCAN {id}"))?;
+             log(&format!("recognised finger {slot}, told fprintd"));
+             prompt.set(State::Matched);
+diff -ruN a/t2-services/t2-touchid/daemon/status.rs b/t2-services/t2-touchid/daemon/status.rs
+--- a/t2-services/t2-touchid/daemon/status.rs	1969-12-31 17:00:00.000000000 -0700
++++ b/t2-services/t2-touchid/daemon/status.rs	2026-12-20 21:28:37.755485717 -0700
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Status file (local patch): /run/t2-touchid-state/status, world-readable,
++//! so user tools and PAM can tell whether Touch ID can work right now.
++//! Written only when the state changes.
++
++use std::sync::Mutex;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++const DIR: &str = "/run/t2-touchid-state";
++static LAST: Mutex<Option<(String, usize)>> = Mutex::new(None);
++
++/// state: "ok", "needs_macos_login" or "unreachable".
++pub fn set(state: &str, fingers: usize, detail: &str) {
++    let mut last = LAST.lock().unwrap();
++    let key = (state.to_owned(), fingers);
++    if last.as_ref() == Some(&key) {
++        return;
++    }
++    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
++    let detail = detail.replace('\n', " ");
++    let body = format!("state={state}\nfingers={fingers}\nsince={now}\ndetail={detail}\n");
++    let tmp = format!("{DIR}/status.tmp");
++    let ok = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, format!("{DIR}/status")));
++    match ok {
++        Ok(()) => {
++            eprintln!("t2-touchid: status -> {state} ({fingers} finger(s))");
++            *last = Some(key);
++        }
++        Err(error) => eprintln!("t2-touchid: cannot write status file: {error}"),
++    }
++}
+diff -ruN a/t2-services/t2-touchid/daemon/wake.rs b/t2-services/t2-touchid/daemon/wake.rs
+--- a/t2-services/t2-touchid/daemon/wake.rs	1969-12-31 17:00:00.000000000 -0700
++++ b/t2-services/t2-touchid/daemon/wake.rs	2026-12-20 21:28:37.752857862 -0700
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Wake-on-touch (local patch, T2_TOUCHID_WAKE_ON_TOUCH=1).
++//!
++//! A screen locker only shows its unlock prompt (and so only asks fprintd for
++//! a finger) after some keyboard or pointer activity. With this enabled, while
++//! the bound user's session is locked (logind LockedHint) the bridge keeps the
++//! sensor armed itself, and when a finger touches it emits a single Shift tap
++//! through a private uinput keyboard. That is ordinary user activity: the
++//! locker brings up its prompt, fprintd asks, and the normal match decides.
++//! Nothing here reports a match to fprintd or unlocks anything.
++
++use std::fs::OpenOptions;
++use std::thread::sleep;
++use std::time::Duration;
++
++use anyhow::{Context, Result};
++use input_linux::{EventKind, InputId, Key, UInputHandle, sys};
++
++pub fn enabled() -> bool {
++    std::env::var("T2_TOUCHID_WAKE_ON_TOUCH").is_ok_and(|v| v == "1")
++}
++
++/// True when any graphical (seated) session of `user` has LockedHint set.
++pub fn session_locked(user: &str) -> bool {
++    locked(user).unwrap_or(false)
++}
++
++type SessionRow = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
++
++fn locked(user: &str) -> zbus::Result<bool> {
++    let connection = zbus::blocking::Connection::system()?;
++    let manager = zbus::blocking::Proxy::new(
++        &connection,
++        "org.freedesktop.login1",
++        "/org/freedesktop/login1",
++        "org.freedesktop.login1.Manager",
++    )?;
++    let sessions: Vec<SessionRow> = manager.call("ListSessions", &())?;
++    for (_, _, name, seat, path) in sessions {
++        if name != user || seat.is_empty() {
++            continue;
++        }
++        let session = zbus::blocking::Proxy::new(
++            &connection,
++            "org.freedesktop.login1",
++            path,
++            "org.freedesktop.login1.Session",
++        )?;
++        if session.get_property::<bool>("LockedHint").unwrap_or(false) {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
++
++/// A virtual keyboard that can only press Shift.
++pub struct Waker {
++    handle: UInputHandle<std::fs::File>,
++}
++
++impl Waker {
++    pub fn new() -> Result<Self> {
++        let file = OpenOptions::new()
++            .write(true)
++            .open("/dev/uinput")
++            .context("open /dev/uinput")?;
++        let handle = UInputHandle::new(file);
++        handle.set_evbit(EventKind::Key)?;
++        handle.set_evbit(EventKind::Synchronize)?;
++        handle.set_keybit(Key::LeftShift)?;
++        handle.set_keybit(Key::Enter)?;
++        let id = InputId { bustype: sys::BUS_VIRTUAL, vendor: 0x1209, product: 0x7432, version: 1 };
++        handle.create(&id, b"t2-touchid wake", 0, &[])?;
++        // Give udev/X a moment to pick the new device up before first use.
++        sleep(Duration::from_millis(500));
++        Ok(Self { handle })
++    }
++
++    /// T2_TOUCHID_WAKE_KEY=enter taps Enter instead of Shift: with a
++    /// password-first lock screen PAM stack that submits the (empty) password
++    /// field, so PAM moves on to the fingerprint module.
++    pub fn tap(&self) -> Result<()> {
++        let enter = std::env::var("T2_TOUCHID_WAKE_KEY").is_ok_and(|v| v == "enter");
++        let key = if enter { Key::Enter as u16 } else { Key::LeftShift as u16 };
++        let events = [
++            event(sys::EV_KEY as u16, key, 1),
++            event(sys::EV_SYN as u16, sys::SYN_REPORT as u16, 0),
++            event(sys::EV_KEY as u16, key, 0),
++            event(sys::EV_SYN as u16, sys::SYN_REPORT as u16, 0),
++        ];
++        self.handle.write(&events[..2])?;
++        sleep(Duration::from_millis(30));
++        self.handle.write(&events[2..])?;
++        Ok(())
++    }
++}
++
++fn event(kind: u16, code: u16, value: i32) -> sys::input_event {
++    sys::input_event {
++        time: sys::timeval { tv_sec: 0, tv_usec: 0 },
++        type_: kind,
++        code,
++        value,
++    }
++}
+diff -ruN a/t2-services/t2-touchid/protocols/t2-biometrickit/src/lib.rs b/t2-services/t2-touchid/protocols/t2-biometrickit/src/lib.rs
+--- a/t2-services/t2-touchid/protocols/t2-biometrickit/src/lib.rs	2026-12-20 21:28:37.721625063 -0700
++++ b/t2-services/t2-touchid/protocols/t2-biometrickit/src/lib.rs	2026-12-20 21:28:37.725309346 -0700
+@@ -78,17 +78,28 @@
+         self.command(proto::RESET_SENSOR, 2, &[], 0)?;
+         self.command(proto::CANCEL, 0, &[], 0)?;
+ 
++        // Older bridgeOS (e.g. 17P2551, shipped with macOS 10.14) does not
++        // know READINESS and answers kIOReturnBadArgument. On those builds the
++        // sensor is already calibrated by bkremoted, and sending
++        // LOAD_CALIBRATION makes the T2 drop the connection, so skip both.
+         let ready = self.command(proto::READINESS, 0, &[], 1)?;
+-        let ready = proto::data(&ready)?;
+-        ensure!(ready.first() == Some(&1), "sensor is not ready");
+-
+-        let calibration = self.request(Value::Array(vec![Value::Integer(11.into())]))?;
+-        let calibration = match calibration.as_array().and_then(|items| items.first()) {
+-            Some(Value::Data(bytes)) if !bytes.is_empty() => bytes.clone(),
+-            _ => bail!("bridgeOS returned no FDR calibration"),
+-        };
+-        let loaded = self.command(proto::LOAD_CALIBRATION, 3, &calibration, 0)?;
+-        ensure!(proto::is_ok(&loaded), "calibration load rejected");
++        if proto::status_signed(&ready) == Some(proto::IORETURN_BAD_ARGUMENT) {
++            eprintln!(
++                "t2-biometrickit: READINESS unsupported (legacy bridgeOS); \
++                 skipping readiness check and calibration load"
++            );
++        } else {
++            let ready = proto::data(&ready)?;
++            ensure!(ready.first() == Some(&1), "sensor is not ready");
++
++            let calibration = self.request(Value::Array(vec![Value::Integer(11.into())]))?;
++            let calibration = match calibration.as_array().and_then(|items| items.first()) {
++                Some(Value::Data(bytes)) if !bytes.is_empty() => bytes.clone(),
++                _ => bail!("bridgeOS returned no FDR calibration"),
++            };
++            let loaded = self.command(proto::LOAD_CALIBRATION, 3, &calibration, 0)?;
++            ensure!(proto::is_ok(&loaded), "calibration load rejected");
++        }
+ 
+         let version = Value::Array(vec![Value::Integer(10.into()), Value::Integer(2.into())]);
+         ensure!(proto::is_ok(&self.request(version)?), "setClientVersion failed");
+@@ -131,6 +142,24 @@
+         Ok(&self.identities)
+     }
+ 
++    /// Add the enrolled fingers of another macOS user id to the ones read by
++    /// `read_identities`, for Macs where the same person enrolled fingers
++    /// under more than one macOS account. Slots stay positional across all.
++    pub fn add_identities(&mut self, user_id: u32) -> Result<usize> {
++        let (identities, records) = (self.identities.clone(), self.records.clone());
++        let added = self.read_identities(user_id)?.len();
++        let mut extra = std::mem::replace(&mut self.identities, identities);
++        let base = self.identities.len();
++        for (i, identity) in extra.iter_mut().enumerate() {
++            identity.slot = base + i;
++        }
++        self.identities.extend(extra);
++        let mut all = records;
++        all.extend_from_slice(&self.records);
++        self.records = all;
++        Ok(added)
++    }
++
+     pub fn identities(&self) -> &[Identity] {
+         &self.identities
+     }
+@@ -337,17 +366,54 @@
+                 }
+             }
+             proto::EVENT_STATS => Event::Statistics(payload.len()),
+-            proto::EVENT_MATCH => Event::MatchResult {
+-                slot: self.matched_slot(payload),
+-                bytes: payload.len(),
+-            },
++            proto::EVENT_MATCH => {
++                let slot = self.matched_slot(payload);
++                if slot.is_none() && std::env::var_os("T2_TOUCHID_DEBUG").is_some() {
++                    self.debug_match(payload);
++                }
++                Event::MatchResult { slot, bytes: payload.len() }
++            }
+             _ => Event::Other { kind, bytes: payload.len() },
+         }
+     }
+ 
++    /// Debug aid (T2_TOUCHID_DEBUG set): show where known UUIDs / uids
++    /// appear in an unrecognised match result.
++    fn debug_match(&self, payload: &[u8]) {
++        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
++        eprintln!("t2-biometrickit: debug: result head {}", hex(&payload[..payload.len().min(96)]));
++        for identity in &self.identities {
++            let at: Vec<usize> = payload.windows(16).enumerate()
++                .filter(|(_, w)| *w == identity.uuid).map(|(i, _)| i).collect();
++            eprintln!("t2-biometrickit: debug: slot {} uuid {} found at {:?}", identity.slot, hex(&identity.uuid), at);
++        }
++        if let Some(first) = self.identities.first() {
++            let uid = first.user_id.to_le_bytes();
++            for (i, _) in payload.windows(4).enumerate().filter(|(_, w)| *w == uid).take(8) {
++                let end = (i + 24).min(payload.len());
++                eprintln!("t2-biometrickit: debug: uid bytes at {i}: {}", hex(&payload[i..end]));
++            }
++        }
++    }
++
+     /// The result record carries the matched identity's UUID somewhere inside
+     /// it; find which enrolled finger that is.
+     fn matched_slot(&self, payload: &[u8]) -> Option<usize> {
++        // bridgeOS 17P2551: bytes 16..20 hold the matched macOS uid and
++        // 20..36 the matched identity UUID (uid 0xffffffff = no match). The
++        // SEP identifies against every user's templates, not only the ones
++        // sent with the request, so check both the uid and the UUID.
++        if payload.len() >= 36 {
++            let uid = u32::from_le_bytes(payload[16..20].try_into().unwrap());
++            if uid == u32::MAX {
++                return None;
++            }
++            if let Some(found) = self.identities.iter().position(|identity| {
++                identity.user_id == uid && payload[20..36] == identity.uuid
++            }) {
++                return Some(found);
++            }
++        }
+         self.identities.iter().position(|identity| {
+             payload
+                 .windows(16)
+diff -ruN a/t2-services/t2-touchid/protocols/t2-biometrickit/src/proto.rs b/t2-services/t2-touchid/protocols/t2-biometrickit/src/proto.rs
+--- a/t2-services/t2-touchid/protocols/t2-biometrickit/src/proto.rs	2026-12-20 21:28:37.735580233 -0700
++++ b/t2-services/t2-touchid/protocols/t2-biometrickit/src/proto.rs	2026-12-20 21:28:37.737917792 -0700
+@@ -15,6 +15,9 @@
+ pub const SKS_LOCK_STATE: u16 = 0x27;
+ pub const MATCH: u16 = 0x04;
+ pub const READINESS: u16 = 0x53;
++
++/// kIOReturnBadArgument as the SEP sends it (signed 32-bit, 0xE00002C2).
++pub const IORETURN_BAD_ARGUMENT: i64 = 0xE00002C2u32 as i32 as i64;
+ pub const USER_IDENTITIES: u16 = 0x42;
+ pub const RESET_SENSOR: u16 = 2;
+ 
+@@ -181,7 +184,10 @@
+ 
+ pub fn data(reply: &Value) -> Result<Vec<u8>> {
+     if !is_ok(reply) {
+-        bail!("BiometricKit status {:#010x}", status(reply) as u32);
++        // Report the real (often negative) SEP code, not the u64::MAX
++        // placeholder `status` uses, which printed as a misleading 0xffffffff.
++        let code = status_signed(reply).map_or(status(reply) as u32, |c| c as u32);
++        bail!("BiometricKit status {:#010x}", code);
+     }
+     match reply.as_array().and_then(|items| items.get(1)) {
+         Some(Value::Data(bytes)) => Ok(bytes.clone()),

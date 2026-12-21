@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lock and show the unlock prompt right away (password or Touch ID).
+xfce4-screensaver-command --lock || exec xflock4
+sleep 0.7
+xfce4-screensaver-command --poke

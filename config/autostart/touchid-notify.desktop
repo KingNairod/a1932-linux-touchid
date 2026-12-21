@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=touchid-notify
+Exec=sh -c '"$HOME/.local/bin/touchid-notify"'
+OnlyShowIn=XFCE;
+NoDisplay=true

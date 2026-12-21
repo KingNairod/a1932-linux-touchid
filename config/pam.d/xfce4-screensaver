@@ -1,0 +1,9 @@
+# Lock screen: password first (instant), or touch Touch ID: the t2-touchid daemon
+# presses Enter (empty password fails), then pam_fprintd verifies the finger.
+# Restore: copy back your backup of this file (keep one before replacing it!)
+auth    optional    pam_exec.so quiet stdout /usr/local/bin/touchid-status --pam   # Touch ID status warning (local)
+auth    [success=2 default=ignore]  pam_unix.so nodelay
+auth    [success=1 default=ignore]  pam_fprintd.so max-tries=1 timeout=10
+auth    requisite                   pam_deny.so
+auth    required                    pam_permit.so
+auth    optional                    pam_gnome_keyring.so

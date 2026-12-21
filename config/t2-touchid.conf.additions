@@ -1,0 +1,16 @@
+# Add to /etc/kait2en/t2-touchid.conf (options added by the patch; all optional)
+
+# macOS uid whose fingers are used (501 = first macOS account). "auto" also works.
+T2_TOUCHID_UID=501
+# Also accept fingers enrolled under other macOS accounts (comma separated).
+T2_TOUCHID_EXTRA_UIDS=502
+# Expose all fingers to fprintd as ONE print. Needed with fprintd 1.94.x on
+# Ubuntu/Mint 24.04, which only verifies the first stored print for "any".
+T2_TOUCHID_SINGLE_PRINT=1
+# Wake the lock screen when a finger touches Touch ID while locked.
+T2_TOUCHID_WAKE_ON_TOUCH=1
+# Key tapped on touch: "enter" (for the password-first lock screen PAM in
+# config/pam.d/xfce4-screensaver) or default Shift.
+T2_TOUCHID_WAKE_KEY=enter
+# Debug: dump unrecognised match results to the journal.
+#T2_TOUCHID_DEBUG=1

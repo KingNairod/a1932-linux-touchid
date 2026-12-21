@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=lock-hint
+Exec=sh -c '"$HOME/.local/bin/lock-hint"'
+OnlyShowIn=XFCE;
+NoDisplay=true

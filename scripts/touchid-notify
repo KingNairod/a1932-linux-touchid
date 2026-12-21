@@ -1,0 +1,17 @@
+#!/bin/sh
+# Desktop notification of Touch ID status: once after login, then on every change.
+sleep 15
+last=""
+while :; do
+    s=$(touchid-status --short 2>/dev/null)
+    if [ "$s" != "$last" ] && [ "$s" != "unknown" ]; then
+        msg=$(touchid-status 2>/dev/null | head -1)
+        if [ "$s" = ready ]; then
+            notify-send -i fingerprint-gui -u low -t 4000 "Touch ID" "$msg"
+        else
+            notify-send -i dialog-warning -u critical "Touch ID is OFF" "$msg"
+        fi
+        last=$s
+    fi
+    sleep 20
+done

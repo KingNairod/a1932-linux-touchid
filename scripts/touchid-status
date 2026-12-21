@@ -1,0 +1,24 @@
+#!/bin/sh
+# touchid-status: is Linux Touch ID usable right now? (reads the t2-touchid daemon's status)
+#   touchid-status          human-readable; exit 0 ready, 1 needs macOS login, 2 off/unreachable
+#   touchid-status --pam    for pam_exec: prints a warning only when NOT ready, always exit 0
+#   touchid-status --short  one word: ready | needs-macos-login | unreachable | service-off | unknown
+F=${TOUCHID_STATUS_FILE:-/run/t2-touchid-state/status}
+state=unknown; fingers=0; detail=
+if [ -z "$TOUCHID_STATUS_FILE" ] && ! systemctl is-active -q kait2en-t2-touchid 2>/dev/null; then
+    state=service_off
+elif [ -r "$F" ]; then
+    state=$(sed -n 's/^state=//p' "$F"); fingers=$(sed -n 's/^fingers=//p' "$F"); detail=$(sed -n 's/^detail=//p' "$F")
+fi
+case "$state" in
+    ok)                short=ready; code=0; msg="Touch ID ready ($fingers fingers).";;
+    needs_macos_login) short=needs-macos-login; code=1; msg="Touch ID OFF: boot macOS, log in with your password, then Apple menu > Restart into Linux.";;
+    unreachable)       short=unreachable; code=2; msg="Touch ID OFF: the T2 sensor can't be reached. Try a Restart (via macOS if it persists).";;
+    service_off)       short=service-off; code=2; msg="Touch ID OFF: the Touch ID service isn't running.";;
+    *)                 short=unknown; code=2; msg="Touch ID status unknown (still starting?).";;
+esac
+case "$1" in
+    --pam)   [ "$code" -ne 0 ] && echo "$msg Use your password."; exit 0;;
+    --short) echo "$short"; exit $code;;
+    *)       echo "$msg"; [ -n "$detail" ] && [ "$code" -ne 0 ] && echo "  detail: $detail"; exit $code;;
+esac
