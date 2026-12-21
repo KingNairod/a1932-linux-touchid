@@ -14,6 +14,9 @@ Reported upstream: [kaiT2en/KaiT2en-Fedora#150](https://github.com/kaiT2en/KaiT2
 > Tested on: MacBookAir8,2 (A1932), bridgeOS 17P2551, Linux Mint 22.3 XFCE (Ubuntu 24.04 base),
 > t2 kernel, KaiT2en `t2-touchid` 0.1.0-3, fprintd 1.94.3, libfprint 1.94.7.
 
+
+<sub>Search terms: MacBook Air 2018 / 2019 Touch ID Linux, A1932 fingerprint Linux, MacBookAir8,1, MacBookAir8,2, T2 Touch ID Ubuntu / Linux Mint / Fedora, fprintd T2, t2-touchid not working, "cannot reach the sensor: BiometricKit status 0xffffffff", bridgeOS 17P2551, Mojave T2 firmware Touch ID Linux.</sub>
+
 ---
 
 ## The symptom
